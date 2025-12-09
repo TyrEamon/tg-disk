@@ -1,0 +1,194 @@
+# Docker Compose 生产环境配置
+# 适用于 VPS、云服务器等生产环境
+
+version: '3.8'
+
+services:
+  # tg-disk 主服务
+  tg-disk:
+    image: ghcr.io/yohann0617/tg-disk:master
+    container_name: tg-disk
+    restart: unless-stopped
+    ports:
+      # 只绑定本地，通过反向代理访问
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # 配置文件 (只读)
+      - ./.env:/app/.env:ro
+      # 日志目录
+      - ./logs:/app/logs
+      # 临时文件目录
+      - ./tmp:/tmp
+    environment:
+      - TZ=Asia/Shanghai
+    # 健康检查
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:8080/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    # 资源限制
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+        reservations:
+          memory: 256M
+          cpus: '0.25'
+    # 安全配置
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    # 网络配置
+    networks:
+      - tg-disk-net
+    depends_on:
+      - redis
+
+  # Redis 缓存 (可选)
+  redis:
+    image: redis:7-alpine
+    container_name: tg-disk-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+      - ./redis.conf:/usr/local/etc/redis/redis.conf:ro
+    command: redis-server /usr/local/etc/redis/redis.conf
+    # 资源限制
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+        reservations:
+          memory: 128M
+          cpus: '0.1'
+    # 安全配置
+    security_opt:
+      - no-new-privileges:true
+    # 网络
+    networks:
+      - tg-disk-net
+
+  # Nginx 反向代理
+  nginx:
+    image: nginx:alpine
+    container_name: tg-disk-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      # Nginx 配置
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      # SSL 证书
+      - ./ssl:/etc/nginx/ssl:ro
+      # 日志
+      - ./logs/nginx:/var/log/nginx
+      # 静态文件缓存
+      - nginx-cache:/var/cache/nginx
+    depends_on:
+      - tg-disk
+    # 健康检查
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    # 资源限制
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+        reservations:
+          memory: 128M
+          cpus: '0.1'
+    # 安全配置
+    security_opt:
+      - no-new-privileges:true
+    # 网络
+    networks:
+      - tg-disk-net
+
+  # Prometheus 监控 (可选)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: tg-disk-prometheus
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=30d'
+      - '--web.enable-lifecycle'
+    # 资源限制
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+        reservations:
+          memory: 256M
+          cpus: '0.25'
+    # 网络
+    networks:
+      - tg-disk-net
+
+  # Grafana 可视化 (可选)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: tg-disk-grafana
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+      - GF_USERS_ALLOW_SIGN_UP=false
+    # 资源限制
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+        reservations:
+          memory: 128M
+          cpus: '0.1'
+    # 网络
+    networks:
+      - tg-disk-net
+
+# 网络配置
+networks:
+  tg-disk-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+# 数据卷
+volumes:
+  redis-data:
+    driver: local
+  prometheus-data:
+    driver: local
+  grafana-data:
+    driver: local
+  nginx-cache:
+    driver: local
