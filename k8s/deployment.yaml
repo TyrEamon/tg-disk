@@ -1,0 +1,275 @@
+# Kubernetes 部署配置 for tg-disk
+# 适用于 Leaflow、GKE、EKS 等 Kubernetes 平台
+
+---
+# Secret 配置 (敏感信息)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tg-disk-secrets
+  namespace: default
+type: Opaque
+stringData:
+  # 请替换为实际值
+  bot-token: "your_bot_token_here"
+  chat-id: "your_chat_id_here"
+  access-pwd: "your_secure_password"
+
+---
+# ConfigMap 配置 (非敏感配置)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tg-disk-config
+  namespace: default
+data:
+  PORT: "8080"
+  PROXY: ""
+  BASE_URL: ""
+
+---
+# Deployment 配置
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tg-disk
+  namespace: default
+  labels:
+    app: tg-disk
+    version: v1
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: tg-disk
+  template:
+    metadata:
+      labels:
+        app: tg-disk
+        version: v1
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+      - name: tg-disk
+        image: ghcr.io/yohann0617/tg-disk:master
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+          protocol: TCP
+        env:
+        # 从 ConfigMap 读取配置
+        - name: PORT
+          valueFrom:
+            configMapKeyRef:
+              name: tg-disk-config
+              key: PORT
+        - name: PROXY
+          valueFrom:
+            configMapKeyRef:
+              name: tg-disk-config
+              key: PROXY
+        - name: BASE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: tg-disk-config
+              key: BASE_URL
+        # 从 Secret 读取敏感配置
+        - name: BOT_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: tg-disk-secrets
+              key: bot-token
+        - name: CHAT_ID
+          valueFrom:
+            secretKeyRef:
+              name: tg-disk-secrets
+              key: chat-id
+        - name: ACCESS_PWD
+          valueFrom:
+            secretKeyRef:
+              name: tg-disk-secrets
+              key: access-pwd
+        # 资源限制
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        # 健康检查
+        livenessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+        # 安全配置
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}
+      # 节点选择器 (可选)
+      # nodeSelector:
+      #   node-type: application
+      # 容忍度 (可选)
+      # tolerations:
+      # - key: "application"
+      #   operator: "Equal"
+      #   value: "true"
+      #   effect: "NoSchedule"
+
+---
+# Service 配置
+apiVersion: v1
+kind: Service
+metadata:
+  name: tg-disk-service
+  namespace: default
+  labels:
+    app: tg-disk
+spec:
+  type: ClusterIP
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+    protocol: TCP
+  selector:
+    app: tg-disk
+
+---
+# Ingress 配置 (可选，用于外部访问)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tg-disk-ingress
+  namespace: default
+  annotations:
+    # Nginx Ingress 注解
+    kubernetes.io/ingress.class: "nginx"
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "75"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    # SSL 证书 (如果使用 cert-manager)
+    # cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  tls:
+  - hosts:
+    - your-domain.com
+    secretName: tg-disk-tls
+  rules:
+  - host: your-domain.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: tg-disk-service
+            port:
+              number: 80
+
+---
+# HorizontalPodAutoscaler 配置 (可选)
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: tg-disk-hpa
+  namespace: default
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: tg-disk
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
+
+---
+# ServiceMonitor 配置 (用于 Prometheus 监控)
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: tg-disk-monitor
+  namespace: default
+  labels:
+    app: tg-disk
+spec:
+  selector:
+    matchLabels:
+      app: tg-disk
+  endpoints:
+  - port: http
+    path: /metrics
+    interval: 30s
+    scrapeTimeout: 10s
+
+---
+# NetworkPolicy 配置 (网络安全)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tg-disk-netpol
+  namespace: default
+spec:
+  podSelector:
+    matchLabels:
+      app: tg-disk
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: ingress-nginx
+    ports:
+    - protocol: TCP
+      port: 8080
+  egress:
+  - {} # 允许所有出站流量 (访问 Telegram API)
